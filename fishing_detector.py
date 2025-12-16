@@ -1,138 +1,285 @@
 """
-Fishing Detector - Monitors screen to detect fishing status in game
+Fishing Detector - Object-Oriented Implementation
+Monitors screen to detect fishing status in game
 """
+import os
 import time
-from PIL import ImageGrab
+from PIL import ImageGrab, Image
 import re
 import easyocr
 import numpy as np
+from typing import Tuple, List, Optional
+from dataclasses import dataclass
+from dotenv import load_dotenv
+from notify import NotificationManager, NotificationConfig
 
-class FishingDetector:
-    def __init__(self):
-        # Text patterns that indicate NOT fishing
-        self.not_fishing_patterns = [
-            r"press\s+space.*fishing",  # "Press SPACE near a body of water to start fishing"
-        ]
+# Load environment variables
+load_dotenv()
+
+
+@dataclass
+class DetectorConfig:
+    """Configuration for the fishing detector"""
+    # Screen region percentages (0.0 to 1.0)
+    region_left_pct: float = 0.37
+    region_top_pct: float = 0.05
+    region_right_pct: float = 0.63
+    region_bottom_pct: float = 0.08
+    
+    # Detection interval
+    check_interval: float = 1.0
+    
+    # OCR settings
+    ocr_language: str = 'en'
+    ocr_gpu: bool = False
+    
+    # Patterns
+    not_fishing_patterns: List[str] = None
+    fishing_patterns: List[str] = None
+    
+    # Debug settings
+    save_screenshots: bool = True
+    show_detected_text: bool = True
+    
+    # Notification settings
+    notification_config: Optional[NotificationConfig] = None
+    
+    def __post_init__(self):
+        if self.not_fishing_patterns is None:
+            self.not_fishing_patterns = [
+                r"press\s+space.*to\s+start\s+fishing",
+            ]
         
-        # Text patterns that indicate FISHING
-        self.fishing_patterns = [
-            r"you\s+are\s+currently\s+fishing",  # "You are currently fishing. Please wait until you feel a bite."
-            r"you\s+got\s+a\s+bite",  # "You got a bite. Press SPACE to start reeling it in."
-        ]
-        
-        # Screen region to monitor - top center area where fishing text appears
-        # Format: (left, top, right, bottom)
-        # Get screen size and set region to top-center 60% width, top 15% height
+        if self.fishing_patterns is None:
+            self.fishing_patterns = [
+                r"you\s+are\s+currently\s+fishing",
+                r"you\s+got\s+a\s+bite",
+                r"press\s+space.*reeling",
+            ]
+
+
+class ScreenRegion:
+    """Handles screen region capture"""
+    
+    def __init__(self, config: DetectorConfig):
+        self.config = config
+        self._calculate_region()
+    
+    def _calculate_region(self) -> None:
+        """Calculate screen region from percentages"""
         screen = ImageGrab.grab()
         screen_width, screen_height = screen.size
         
-        left = int(screen_width * 0.2)    # Start at 20% from left
-        top = 0                            # Top of screen
-        right = int(screen_width * 0.8)   # End at 80% from left
-        bottom = int(screen_height * 0.15) # Top 15% of screen
+        self.left = int(screen_width * self.config.region_left_pct)
+        self.top = int(screen_height * self.config.region_top_pct)
+        self.right = int(screen_width * self.config.region_right_pct)
+        self.bottom = int(screen_height * self.config.region_bottom_pct)
         
-        self.monitor_region = (left, top, right, bottom)
-        print(f"Monitoring region: {self.monitor_region}")
-        
-        self.is_fishing = False
-        self.last_status_change = time.time()
-        
-        # Initialize EasyOCR reader (this may take a moment on first run)
-        print("Initializing OCR engine...")
-        self.reader = easyocr.Reader(['en'], gpu=False)
-        print("OCR engine ready!")
-        
-    def capture_screen(self):
-        """Capture the screen region"""
-        if self.monitor_region:
-            screenshot = ImageGrab.grab(bbox=self.monitor_region)
-        else:
-            screenshot = ImageGrab.grab()
-        return screenshot
+        self.bbox = (self.left, self.top, self.right, self.bottom)
+        print(f"Monitoring region: {self.bbox}")
     
-    def extract_text(self, image):
+    def capture(self) -> Image.Image:
+        """Capture the defined screen region"""
+        return ImageGrab.grab(bbox=self.bbox)
+    
+    def get_dimensions(self) -> Tuple[int, int]:
+        """Get width and height of the region"""
+        width = self.right - self.left
+        height = self.bottom - self.top
+        return (width, height)
+
+
+class OCREngine:
+    """Handles text extraction from images"""
+    
+    def __init__(self, config: DetectorConfig):
+        self.config = config
+        print("Initializing OCR engine...")
+        self.reader = easyocr.Reader([config.ocr_language], gpu=config.ocr_gpu)
+        print("OCR engine ready!")
+    
+    def extract_text(self, image: Image.Image) -> str:
         """Extract text from image using OCR"""
         try:
-            # Convert PIL image to numpy array for EasyOCR
             img_array = np.array(image)
-            
-            # Use EasyOCR to extract text
             results = self.reader.readtext(img_array, detail=0)
-            
-            # Combine all detected text
             text = ' '.join(results)
             return text.strip()
         except Exception as e:
             print(f"Error extracting text: {e}")
             return ""
+
+
+class PatternMatcher:
+    """Handles pattern matching for fishing status detection"""
     
-    def check_fishing_status(self, text):
+    def __init__(self, config: DetectorConfig):
+        self.config = config
+    
+    def is_fishing(self, text: str) -> bool:
         """Determine if currently fishing based on detected text"""
         if not text:
-            # No text = NOT fishing
             return False
         
         text_lower = text.lower()
         
-        # Check for NOT fishing patterns
-        for pattern in self.not_fishing_patterns:
+        # Check for NOT fishing patterns first
+        for pattern in self.config.not_fishing_patterns:
             if re.search(pattern, text_lower, re.IGNORECASE):
                 return False
         
         # Check for FISHING patterns
-        for pattern in self.fishing_patterns:
+        for pattern in self.config.fishing_patterns:
             if re.search(pattern, text_lower, re.IGNORECASE):
                 return True
         
-        # If we have text but no patterns matched, assume not fishing
+        # No patterns matched
         return False
+
+
+class FishingStatus:
+    """Tracks and manages fishing status"""
     
-    def update_status(self, new_status):
-        """Update fishing status and notify if changed"""
+    def __init__(self):
+        self.is_fishing: bool = False
+        self.last_change_time: float = time.time()
+    
+    def update(self, new_status: bool) -> bool:
+        """Update status and return True if status changed"""
         if new_status != self.is_fishing:
             self.is_fishing = new_status
-            self.last_status_change = time.time()
-            
-            # Print status change
-            status_text = "FISHING" if self.is_fishing else "NOT FISHING"
-            timestamp = time.strftime("%H:%M:%S")
-            print(f"[{timestamp}] Status changed: {status_text}")
+            self.last_change_time = time.time()
+            return True
+        return False
     
-    def run(self, interval=1.0):
+    def get_status_text(self) -> str:
+        """Get formatted status text"""
+        return "🎣 FISHING" if self.is_fishing else "❌ NOT FISHING"
+    
+    def get_status_plain(self) -> str:
+        """Get plain status text"""
+        return "FISHING" if self.is_fishing else "NOT FISHING"
+
+
+class FishingDetector:
+    """Main fishing detector orchestrator"""
+    
+    def __init__(self, config: Optional[DetectorConfig] = None):
+        self.config = config or DetectorConfig()
+        
+        # Initialize components
+        self.screen_region = ScreenRegion(self.config)
+        self.ocr_engine = OCREngine(self.config)
+        # Initialize notification manager if configured
+        self.notification_manager = None
+        if self.config.notification_config:
+            self.notification_manager = NotificationManager(self.config.notification_config)
+        
+        self.pattern_matcher = PatternMatcher(self.config)
+        self.status = FishingStatus()
+        
+        self.iteration = 0
+    
+    def _capture_and_analyze(self) -> Tuple[Image.Image, str, bool]:
+        """Capture screen, extract text, and determine fishing status"""
+        # Capture screen
+        screenshot = self.screen_region.capture()
+        
+        # Save screenshot if enabled
+        if self.config.save_screenshots:
+            screenshot.save("monitor_region.png")
+        
+        # Extract text
+        text = self.ocr_engine.extract_text(screenshot)
+        
+        # Check fishing status
+        is_fishing = self.pattern_matcher.is_fishing(text)
+        
+        return screenshot, text, is_fishing
+    
+    def _print_status(self, text: str) -> None:
+        """Print current status to console"""
+        timestamp = time.strftime("%H:%M:%S")
+        status_text = self.status.get_status_text()
+        print(f"[{timestamp}] {status_text}")
+        
+        # Show detected text if enabled and available
+        if self.config.show_detected_text and text and len(text) > 10:
+            print(f"  └─ Text: {text[:60]}")
+    
+    def run(self) -> None:
         """Main loop - continuously monitor screen"""
         print("Fishing Detector started!")
-        print(f"Monitoring every {interval} seconds...")
+        print(f"Monitoring every {self.config.check_interval} seconds...")
         print("Press Ctrl+C to stop\n")
         
         try:
             while True:
-                # Capture screen
-                screenshot = self.capture_screen()
+                self.iteration += 1
                 
-                # Extract text
-                text = self.extract_text(screenshot)
-                
-                # Check fishing status
-                current_status = self.check_fishing_status(text)
+                # Capture and analyze
+                screenshot, text, is_fishing = self._capture_and_analyze()
                 
                 # Update status
-                self.update_status(current_status)
+                status_changed = self.status.update(is_fishing)
                 
-                # Optional: Show detected text for debugging (only if relevant)
-                if text and len(text) > 10:
-                    print(f"[DEBUG] Detected: {text[:80]}")
+                # Send notifications if status changed
+                if status_changed and self.notification_manager:
+                    if self.status.is_fishing:
+                        self.notification_manager.notify_started_fishing()
+                    else:
+                        self.notification_manager.notify_stopped_fishing()
+                
+                # Print status change notification
+                if status_changed:
+                    timestamp = time.strftime("%H:%M:%S")
+                    print(f"[{timestamp}] Status changed: {self.status.get_status_plain()}")
+                
+                # Print current status
+                self._print_status(text)
                 
                 # Wait before next check
-                time.sleep(interval)
+                time.sleep(self.config.check_interval)
                 
         except KeyboardInterrupt:
-            print("\n\nFishing Detector stopped!")
-            print(f"Final status: {'FISHING' if self.is_fishing else 'NOT FISHING'}")
+            print("\n\nFishing detector stopped by user.")
+            print(f"Total checks: {self.iteration}")
+
+
+def main():
+    """Main entry point"""
+    # Configure notifications from environment variables
+    notification_config = NotificationConfig(
+        # Discord - Get webhook from: Server Settings → Integrations → Webhooks
+        discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"),
+        discord_enabled=bool(os.environ.get("DISCORD_WEBHOOK_URL")),
+        
+        # Telegram - Get token from @BotFather, chat_id from @userinfobot
+        telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN"),
+        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID"),
+        telegram_enabled=bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
+        
+        cooldown_seconds=10.0,  # Wait 10 seconds between notifications
+        notify_on_stop_fishing=True,  # Notify when character stops fishing
+        notify_on_start_fishing=False  # Don't notify when fishing starts
+    )
+    
+    # Create detector configuration
+    config = DetectorConfig(
+        region_left_pct=0.37,
+        region_top_pct=0.05,
+        region_right_pct=0.63,
+        region_bottom_pct=0.08,
+        check_interval=10.0,
+        save_screenshots=True,
+        show_detected_text=True,
+        notification_config=notification_config
+    )
+    
+    # Create and run detector
+    detector = FishingDetector(config)
+    detector.run()
 
 
 if __name__ == "__main__":
-    # Create detector instance
-    detector = FishingDetector()
-    
-    # Run the detector (checks every 1 second)
-    detector.run(interval=1.0)
+    main()
