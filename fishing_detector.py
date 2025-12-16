@@ -12,6 +12,11 @@ from typing import Tuple, List, Optional
 from dataclasses import dataclass
 from dotenv import load_dotenv
 from notify import NotificationManager, NotificationConfig
+import pygetwindow as gw
+import win32gui
+import win32ui
+import win32con
+from ctypes import windll
 
 # Load environment variables
 load_dotenv()
@@ -20,7 +25,10 @@ load_dotenv()
 @dataclass
 class DetectorConfig:
     """Configuration for the fishing detector"""
-    # Screen region percentages (0.0 to 1.0)
+    # Window capture settings
+    window_title: Optional[str] = None  # Window title to capture (None = use screen region)
+    
+    # Screen region percentages (0.0 to 1.0) - used when window_title is None
     region_left_pct: float = 0.37
     region_top_pct: float = 0.05
     region_right_pct: float = 0.63
@@ -59,11 +67,45 @@ class DetectorConfig:
 
 
 class ScreenRegion:
-    """Handles screen region capture"""
+    """Handles screen region or window capture"""
     
     def __init__(self, config: DetectorConfig):
         self.config = config
-        self._calculate_region()
+        self.hwnd = None
+        
+        if config.window_title:
+            self._find_window()
+        else:
+            self._calculate_region()
+    
+    def _find_window(self) -> None:
+        """Find window by title"""
+        try:
+            windows = gw.getWindowsWithTitle(self.config.window_title)
+            if windows:
+                # Get the window handle
+                window = windows[0]
+                self.hwnd = win32gui.FindWindow(None, window.title)
+                print(f"Found window: '{window.title}' (Handle: {self.hwnd})")
+                
+                # Calculate region percentages for the window
+                left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+                window_width = right - left
+                window_height = bottom - top
+                
+                self.left = int(window_width * self.config.region_left_pct)
+                self.top = int(window_height * self.config.region_top_pct)
+                self.right = int(window_width * self.config.region_right_pct)
+                self.bottom = int(window_height * self.config.region_bottom_pct)
+                
+                print(f"Monitoring region within window: ({self.left}, {self.top}, {self.right}, {self.bottom})")
+            else:
+                raise ValueError(f"Window with title '{self.config.window_title}' not found!")
+        except Exception as e:
+            print(f"Error finding window: {e}")
+            print("Falling back to screen region capture...")
+            self.hwnd = None
+            self._calculate_region()
     
     def _calculate_region(self) -> None:
         """Calculate screen region from percentages"""
@@ -76,10 +118,66 @@ class ScreenRegion:
         self.bottom = int(screen_height * self.config.region_bottom_pct)
         
         self.bbox = (self.left, self.top, self.right, self.bottom)
-        print(f"Monitoring region: {self.bbox}")
+        print(f"Monitoring screen region: {self.bbox}")
+    
+    def _capture_window(self, hwnd: int) -> Optional[Image.Image]:
+        """Capture a window directly, even if minimized or covered"""
+        try:
+            # Get window dimensions
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            width = right - left
+            height = bottom - top
+            
+            # Get window device context
+            hwndDC = win32gui.GetWindowDC(hwnd)
+            mfcDC = win32ui.CreateDCFromHandle(hwndDC)
+            saveDC = mfcDC.CreateCompatibleDC()
+            
+            # Create bitmap
+            saveBitMap = win32ui.CreateBitmap()
+            saveBitMap.CreateCompatibleBitmap(mfcDC, width, height)
+            saveDC.SelectObject(saveBitMap)
+            
+            # Copy window content to bitmap
+            result = windll.user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 3)
+            
+            # Convert to PIL Image
+            bmpinfo = saveBitMap.GetInfo()
+            bmpstr = saveBitMap.GetBitmapBits(True)
+            
+            img = Image.frombuffer(
+                'RGB',
+                (bmpinfo['bmWidth'], bmpinfo['bmHeight']),
+                bmpstr, 'raw', 'BGRX', 0, 1
+            )
+            
+            # Clean up
+            win32gui.DeleteObject(saveBitMap.GetHandle())
+            saveDC.DeleteDC()
+            mfcDC.DeleteDC()
+            win32gui.ReleaseDC(hwnd, hwndDC)
+            
+            # Crop to monitoring region
+            if result == 1:
+                return img.crop((self.left, self.top, self.right, self.bottom))
+            else:
+                return None
+                
+        except Exception as e:
+            print(f"Error capturing window: {e}")
+            return None
     
     def capture(self) -> Image.Image:
-        """Capture the defined screen region"""
+        """Capture the defined region (window or screen)"""
+        if self.hwnd:
+            # Try window capture first
+            img = self._capture_window(self.hwnd)
+            if img:
+                return img
+            # If window capture fails, fall back to screen region
+            print("Window capture failed, falling back to screen region...")
+        
+        # Screen region capture
         return ImageGrab.grab(bbox=self.bbox)
     
     def get_dimensions(self) -> Tuple[int, int]:
@@ -303,6 +401,7 @@ def main():
     
     # Create detector configuration
     config = DetectorConfig(
+        window_title=os.environ.get("GAME_WINDOW_TITLE"),  # e.g., "Roblox" or your game window title
         region_left_pct=float(os.environ.get("REGION_LEFT_PCT", 0.37)),
         region_top_pct=float(os.environ.get("REGION_TOP_PCT", 0.05)),
         region_right_pct=float(os.environ.get("REGION_RIGHT_PCT", 0.63)),
