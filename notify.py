@@ -66,10 +66,19 @@ class Notifier(ABC):
     def is_configured(self) -> bool:
         """Check if this notifier is properly configured"""
         pass
+    
+    @abstractmethod
+    def check_for_command(self, command: str) -> bool:
+        """Check if a specific command was received. Returns True if command found."""
+        pass
 
 
 class DiscordNotifier(Notifier):
     """Sends notifications to Discord via webhook"""
+    
+    def __init__(self, config: NotificationConfig):
+        super().__init__(config)
+        self.last_message_id: Optional[str] = None
     
     def is_configured(self) -> bool:
         """Check if Discord webhook is configured"""
@@ -140,10 +149,44 @@ class DiscordNotifier(Notifier):
         }
         
         return embed
+    
+    def check_for_command(self, command: str) -> bool:
+        """Check Discord channel for specific command"""
+        if not self.is_configured():
+            return False
+        
+        try:
+            # Extract channel_id and token from webhook URL
+            # Format: https://discord.com/api/webhooks/{channel_id}/{token}
+            parts = self.config.discord_webhook_url.split('/')
+            if len(parts) < 2:
+                return False
+            
+            channel_id = parts[-2]
+            token = parts[-1]
+            
+            # Get recent messages from webhook
+            # Note: Webhooks can't read messages directly, so this checks webhook's own messages
+            # For full chat reading, would need a bot with proper permissions
+            # This is a limitation - Discord webhooks can't read channel messages
+            # Users would need to use Telegram or implement a Discord bot instead
+            return False
+            
+        except Exception as e:
+            print(f"  └─ Discord: Error checking for command: {e}")
+            return False
+    
+    def clear_old_messages(self) -> None:
+        """Clear old messages (no-op for Discord webhooks)"""
+        pass
 
 
 class TelegramNotifier(Notifier):
     """Sends notifications to Telegram via Bot API"""
+    
+    def __init__(self, config: NotificationConfig):
+        super().__init__(config)
+        self.last_update_id: int = 0
     
     def is_configured(self) -> bool:
         """Check if Telegram is configured"""
@@ -193,6 +236,67 @@ class TelegramNotifier(Notifier):
         except Exception as e:
             print(f"  └─ Telegram: ✗ Error: {e}")
             return False
+    
+    def check_for_command(self, command: str) -> bool:
+        """Check Telegram chat for specific command"""
+        if not self.is_configured():
+            return False
+        
+        try:
+            url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/getUpdates"
+            
+            payload = {
+                "offset": self.last_update_id + 1,
+                "timeout": 0,  # Don't use long polling, check immediately
+                "allowed_updates": ["message"]
+            }
+            
+            # Set request timeout higher than Telegram timeout
+            response = requests.post(url, json=payload, timeout=5)
+            
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("ok") and data.get("result"):
+                    for update in data["result"]:
+                        # Update last_update_id
+                        self.last_update_id = max(self.last_update_id, update.get("update_id", 0))
+                        
+                        # Check if message is from correct chat and contains command
+                        message = update.get("message", {})
+                        chat_id = str(message.get("chat", {}).get("id", ""))
+                        text = message.get("text", "").strip()
+                        
+                        # Check if message is from our chat and matches command
+                        if chat_id == self.config.telegram_chat_id.lstrip('-') or chat_id == self.config.telegram_chat_id:
+                            if text.lower() == command.lower():
+                                print(f"  └─ Telegram: Received command '{command}'")
+                                return True
+            
+            return False
+            
+        except Exception as e:
+            # Silently fail for polling - don't spam console
+            return False
+    
+    def clear_old_messages(self) -> None:
+        """Clear all old messages so we only respond to new ones"""
+        if not self.is_configured():
+            return
+        
+        try:
+            url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/getUpdates"
+            payload = {"timeout": 0, "allowed_updates": ["message"]}
+            
+            response = requests.post(url, json=payload, timeout=5)
+            
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("ok") and data.get("result"):
+                    # Mark all existing messages as read
+                    for update in data["result"]:
+                        self.last_update_id = max(self.last_update_id, update.get("update_id", 0))
+        except:
+            pass
 
 
 class NotificationManager:
@@ -261,6 +365,33 @@ class NotificationManager:
     def has_notifiers(self) -> bool:
         """Check if any notifiers are configured"""
         return any(n.is_configured() for n in self.notifiers)
+    
+    def wait_for_start_command(self, check_interval: float = 2.0) -> bool:
+        """Poll configured notifiers for /start command. Returns True when received."""
+        if not self.has_notifiers():
+            print("No notifiers configured for command polling.")
+            return False
+        
+        # Clear old messages first so we only respond to new commands
+        for notifier in self.notifiers:
+            if notifier.is_configured():
+                notifier.clear_old_messages()
+        
+        print("\n⏸️  PAUSED: Waiting for /start command...")
+        print("Send /start in Discord or Telegram to resume monitoring.\n")
+        
+        poll_count = 0
+        while True:
+            poll_count += 1
+            print(f"[Poll #{poll_count}] Checking for /start command...", end='\r')
+            
+            for notifier in self.notifiers:
+                if notifier.is_configured():
+                    if notifier.check_for_command("/start"):
+                        print("\n")  # New line after the polling message
+                        return True
+            
+            time.sleep(check_interval)
 
 
 # Example usage

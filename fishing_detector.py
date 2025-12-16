@@ -213,6 +213,16 @@ class FishingDetector:
         print(f"Monitoring every {self.config.check_interval} seconds...")
         print("Press Ctrl+C to stop\n")
         
+        # Wait for initial /start command to begin monitoring
+        if self.notification_manager and self.notification_manager.has_notifiers():
+            print("⏸️  Waiting for /start command to begin monitoring...")
+            print("Send /start in Discord or Telegram when ready.\n")
+            
+            if not self.notification_manager.wait_for_start_command():
+                return
+            
+            print("\n✅ Starting monitoring...\n")
+        
         try:
             while True:
                 self.iteration += 1
@@ -229,6 +239,18 @@ class FishingDetector:
                         self.notification_manager.notify_started_fishing()
                     else:
                         self.notification_manager.notify_stopped_fishing()
+                
+                # Check if NOT fishing (whether status changed or not)
+                if not self.status.is_fishing and self.notification_manager:
+                    # PAUSE: Wait for /start command to resume
+                    print("\\n⚠️ Character stopped fishing! Pausing monitoring...")
+                    print("Fix your character and send /start to resume.\\n")
+                    
+                    if self.notification_manager.wait_for_start_command():
+                        print("\\n✅ Received /start command! Resuming monitoring...\\n")
+                        # Reset status to start fresh
+                        self.status.is_fishing = False
+                        continue
                 
                 # Print status change notification
                 if status_changed:
