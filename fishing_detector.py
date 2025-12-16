@@ -179,6 +179,7 @@ class FishingDetector:
         self.status = FishingStatus()
         
         self.iteration = 0
+        self.consecutive_not_fishing = 0  # Track consecutive NOT FISHING detections
     
     def _capture_and_analyze(self) -> Tuple[Image.Image, str, bool]:
         """Capture screen, extract text, and determine fishing status"""
@@ -233,24 +234,38 @@ class FishingDetector:
                 # Update status
                 status_changed = self.status.update(is_fishing)
                 
-                # Send notifications if status changed
-                if status_changed and self.notification_manager:
-                    if self.status.is_fishing:
+                # Track consecutive NOT FISHING detections
+                if not is_fishing:
+                    self.consecutive_not_fishing += 1
+                else:
+                    self.consecutive_not_fishing = 0  # Reset on successful fishing detection
+                
+                # Send notifications
+                if self.notification_manager:
+                    # Notify when starting fishing
+                    if status_changed and self.status.is_fishing:
                         self.notification_manager.notify_started_fishing()
-                    else:
+                    
+                    # Notify when NOT fishing is confirmed (2nd consecutive detection)
+                    if self.consecutive_not_fishing == 2:
                         self.notification_manager.notify_stopped_fishing()
                 
-                # Check if NOT fishing (whether status changed or not)
-                if not self.status.is_fishing and self.notification_manager:
+                # Check if NOT fishing for 2 consecutive times
+                if not self.status.is_fishing and self.consecutive_not_fishing >= 2 and self.notification_manager:
                     # PAUSE: Wait for /start command to resume
-                    print("\\n⚠️ Character stopped fishing! Pausing monitoring...")
+                    print("\\n⚠️ Character stopped fishing (confirmed after 2 checks)! Pausing monitoring...")
                     print("Fix your character and send /start to resume.\\n")
                     
                     if self.notification_manager.wait_for_start_command():
                         print("\\n✅ Received /start command! Resuming monitoring...\\n")
-                        # Reset status to start fresh
+                        # Reset counters
                         self.status.is_fishing = False
+                        self.consecutive_not_fishing = 0
                         continue
+                elif not self.status.is_fishing and self.consecutive_not_fishing == 1:
+                    # First failure - just log it
+                    timestamp = time.strftime("%H:%M:%S")
+                    print(f"[{timestamp}] ⚠️ NOT FISHING detected (1st time) - will verify on next check...")
                 
                 # Print status change notification
                 if status_changed:
@@ -281,19 +296,19 @@ def main():
         telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID"),
         telegram_enabled=bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
         
-        cooldown_seconds=10.0,  # Wait 10 seconds between notifications
-        notify_on_stop_fishing=True,  # Notify when character stops fishing
-        notify_on_start_fishing=False  # Don't notify when fishing starts
+        cooldown_seconds=float(os.environ.get("NOTIFICATION_COOLDOWN_SECONDS", 10.0)),  # Wait 10 seconds between notifications
+        notify_on_stop_fishing=bool(os.environ.get("NOTIFY_ON_STOP_FISHING", "True").lower() == "true"),  # Notify when character stops fishing
+        notify_on_start_fishing=bool(os.environ.get("NOTIFY_ON_START_FISHING", "False").lower() == "true")  # Notify when fishing starts
     )
     
     # Create detector configuration
     config = DetectorConfig(
-        region_left_pct=0.37,
-        region_top_pct=0.05,
-        region_right_pct=0.63,
-        region_bottom_pct=0.08,
-        check_interval=10.0,
-        save_screenshots=True,
+        region_left_pct=float(os.environ.get("REGION_LEFT_PCT", 0.37)),
+        region_top_pct=float(os.environ.get("REGION_TOP_PCT", 0.05)),
+        region_right_pct=float(os.environ.get("REGION_RIGHT_PCT", 0.63)),
+        region_bottom_pct=float(os.environ.get("REGION_BOTTOM_PCT", 0.08)),
+        check_interval=float(os.environ.get("CHECK_INTERVAL", 10.0)),
+        save_screenshots=bool(os.environ.get("SAVE_SCREENSHOTS", "True").lower() == "true"),
         show_detected_text=True,
         notification_config=notification_config
     )
