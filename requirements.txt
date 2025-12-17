@@ -6,3 +6,4 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 PyGetWindow>=0.0.9
 pywin32>=306
+dxcam>=0.0.5

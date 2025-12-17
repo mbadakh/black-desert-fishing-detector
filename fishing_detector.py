@@ -14,9 +14,7 @@ from dotenv import load_dotenv
 from notify import NotificationManager, NotificationConfig
 import pygetwindow as gw
 import win32gui
-import win32ui
-import win32con
-from ctypes import windll
+from windows_capture import WindowsCapture, Frame, InternalCaptureControl
 
 # Load environment variables
 load_dotenv()
@@ -72,6 +70,8 @@ class ScreenRegion:
     def __init__(self, config: DetectorConfig):
         self.config = config
         self.hwnd = None
+        self.capture_engine = None  # Windows.Graphics.Capture engine
+        self.latest_frame = None  # Store the latest captured frame
         
         if config.window_title:
             self._find_window()
@@ -99,6 +99,9 @@ class ScreenRegion:
                 self.bottom = int(window_height * self.config.region_bottom_pct)
                 
                 print(f"Monitoring region within window: ({self.left}, {self.top}, {self.right}, {self.bottom})")
+                
+                # Initialize Windows.Graphics.Capture for this window
+                self._init_capture()
             else:
                 raise ValueError(f"Window with title '{self.config.window_title}' not found!")
         except Exception as e:
@@ -106,6 +109,67 @@ class ScreenRegion:
             print("Falling back to screen region capture...")
             self.hwnd = None
             self._calculate_region()
+    
+    def _init_capture(self) -> None:
+        """Initialize Windows.Graphics.Capture for the window"""
+        try:
+            parent_ref = self
+            
+            # Create capture class with callbacks
+            class GameCapture(WindowsCapture):
+                def __init__(self):
+                    # Pass window_name to capture the specific window
+                    super().__init__(
+                        cursor_capture=False,
+                        draw_border=False,
+                        monitor_index=None,
+                        window_name=parent_ref.config.window_title
+                    )
+                
+                @self.capture_engine.event if hasattr(self, 'capture_engine') and self.capture_engine else (lambda x: x)
+                def on_frame_arrived(self, frame: Frame, capture_control: InternalCaptureControl):
+                    """Called when a new frame is captured"""
+                    # Store the latest frame in the parent ScreenRegion
+                    parent_ref.latest_frame = frame
+                
+                @self.capture_engine.event if hasattr(self, 'capture_engine') and self.capture_engine else (lambda x: x)
+                def on_closed(self):
+                    """Called when capture is closed"""
+                    print("Window capture closed")
+            
+            # Create and configure capture instance
+            self.capture_engine = WindowsCapture(
+                cursor_capture=False,
+                draw_border=False,
+                monitor_index=None,
+                window_name=self.config.window_title
+            )
+            
+            # Set up event handlers
+            @self.capture_engine.event
+            def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
+                """Called when a new frame is captured"""
+                # Store the latest frame
+                self.latest_frame = frame
+            
+            @self.capture_engine.event
+            def on_closed():
+                """Called when capture is closed"""
+                print("Window capture closed")
+            
+            # Start capture in a separate thread
+            self.capture_engine.start_free_threaded()
+            
+            # Give it a moment to capture the first frame
+            time.sleep(0.5)
+            
+            print("✅ Windows.Graphics.Capture initialized - can capture even when window is covered!")
+            
+        except Exception as e:
+            print(f"⚠️  Could not initialize Windows.Graphics.Capture: {e}")
+            import traceback
+            traceback.print_exc()
+            self.capture_engine = None
     
     def _calculate_region(self) -> None:
         """Calculate screen region from percentages"""
@@ -120,65 +184,46 @@ class ScreenRegion:
         self.bbox = (self.left, self.top, self.right, self.bottom)
         print(f"Monitoring screen region: {self.bbox}")
     
-    def _capture_window(self, hwnd: int) -> Optional[Image.Image]:
-        """Capture a window directly, even if minimized or covered"""
-        try:
-            # Get window dimensions
-            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-            width = right - left
-            height = bottom - top
-            
-            # Get window device context
-            hwndDC = win32gui.GetWindowDC(hwnd)
-            mfcDC = win32ui.CreateDCFromHandle(hwndDC)
-            saveDC = mfcDC.CreateCompatibleDC()
-            
-            # Create bitmap
-            saveBitMap = win32ui.CreateBitmap()
-            saveBitMap.CreateCompatibleBitmap(mfcDC, width, height)
-            saveDC.SelectObject(saveBitMap)
-            
-            # Copy window content to bitmap
-            result = windll.user32.PrintWindow(hwnd, saveDC.GetSafeHdc(), 3)
-            
-            # Convert to PIL Image
-            bmpinfo = saveBitMap.GetInfo()
-            bmpstr = saveBitMap.GetBitmapBits(True)
-            
-            img = Image.frombuffer(
-                'RGB',
-                (bmpinfo['bmWidth'], bmpinfo['bmHeight']),
-                bmpstr, 'raw', 'BGRX', 0, 1
-            )
-            
-            # Clean up
-            win32gui.DeleteObject(saveBitMap.GetHandle())
-            saveDC.DeleteDC()
-            mfcDC.DeleteDC()
-            win32gui.ReleaseDC(hwnd, hwndDC)
-            
-            # Crop to monitoring region
-            if result == 1:
-                return img.crop((self.left, self.top, self.right, self.bottom))
-            else:
-                return None
-                
-        except Exception as e:
-            print(f"Error capturing window: {e}")
-            return None
-    
     def capture(self) -> Image.Image:
         """Capture the defined region (window or screen)"""
-        if self.hwnd:
-            # Try window capture first
-            img = self._capture_window(self.hwnd)
-            if img:
-                return img
-            # If window capture fails, fall back to screen region
-            print("Window capture failed, falling back to screen region...")
+        if self.hwnd and self.capture_engine and self.latest_frame:
+            try:
+                # Check if window is minimized
+                if win32gui.IsIconic(self.hwnd):
+                    print("⚠️  Game window is minimized!")
+                    return Image.new('RGB', (self.right - self.left, self.bottom - self.top), color='black')
+                
+                # Convert the captured frame to PIL Image
+                # The frame is already the window content, not the screen!
+                frame_array = self.latest_frame.frame_buffer
+                
+                # Create PIL Image from the numpy array (BGRA format from Windows.Graphics.Capture)
+                # Convert BGRA to RGB
+                img = Image.fromarray(frame_array[:, :, :3])  # Take only RGB channels, skip Alpha
+                
+                # Crop to the monitoring region within the window
+                cropped = img.crop((self.left, self.top, self.right, self.bottom))
+                return cropped
+                    
+            except Exception as e:
+                print(f"Error capturing with Windows.Graphics.Capture: {e}")
+                import traceback
+                traceback.print_exc()
         
-        # Screen region capture
-        return ImageGrab.grab(bbox=self.bbox)
+        # Fallback to screen capture
+        if hasattr(self, 'bbox'):
+            return ImageGrab.grab(bbox=self.bbox)
+        elif self.hwnd:
+            # Calculate screen region from window
+            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
+            abs_left = left + self.left
+            abs_top = top + self.top
+            abs_right = left + self.right
+            abs_bottom = top + self.bottom
+            bbox = (abs_left, abs_top, abs_right, abs_bottom)
+            return ImageGrab.grab(bbox=bbox)
+        
+        return Image.new('RGB', (100, 100), color='black')
     
     def get_dimensions(self) -> Tuple[int, int]:
         """Get width and height of the region"""
