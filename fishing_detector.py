@@ -12,7 +12,6 @@ from typing import Tuple, List, Optional
 from dataclasses import dataclass
 from dotenv import load_dotenv
 from notify import NotificationManager, NotificationConfig
-import pygetwindow as gw
 import win32gui
 from windows_capture import WindowsCapture, Frame, InternalCaptureControl
 
@@ -81,12 +80,10 @@ class ScreenRegion:
     def _find_window(self) -> None:
         """Find window by title"""
         try:
-            windows = gw.getWindowsWithTitle(self.config.window_title)
-            if windows:
-                # Get the window handle
-                window = windows[0]
-                self.hwnd = win32gui.FindWindow(None, window.title)
-                print(f"Found window: '{window.title}' (Handle: {self.hwnd})")
+            # Find window directly using win32gui
+            self.hwnd = win32gui.FindWindow(None, self.config.window_title)
+            if self.hwnd:
+                print(f"Found window: '{self.config.window_title}' (Handle: {self.hwnd})")
                 
                 # Calculate region percentages for the window
                 left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
@@ -113,30 +110,6 @@ class ScreenRegion:
     def _init_capture(self) -> None:
         """Initialize Windows.Graphics.Capture for the window"""
         try:
-            parent_ref = self
-            
-            # Create capture class with callbacks
-            class GameCapture(WindowsCapture):
-                def __init__(self):
-                    # Pass window_name to capture the specific window
-                    super().__init__(
-                        cursor_capture=False,
-                        draw_border=False,
-                        monitor_index=None,
-                        window_name=parent_ref.config.window_title
-                    )
-                
-                @self.capture_engine.event if hasattr(self, 'capture_engine') and self.capture_engine else (lambda x: x)
-                def on_frame_arrived(self, frame: Frame, capture_control: InternalCaptureControl):
-                    """Called when a new frame is captured"""
-                    # Store the latest frame in the parent ScreenRegion
-                    parent_ref.latest_frame = frame
-                
-                @self.capture_engine.event if hasattr(self, 'capture_engine') and self.capture_engine else (lambda x: x)
-                def on_closed(self):
-                    """Called when capture is closed"""
-                    print("Window capture closed")
-            
             # Create and configure capture instance
             self.capture_engine = WindowsCapture(
                 cursor_capture=False,
